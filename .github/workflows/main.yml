@@ -1,0 +1,201 @@
+name: Secure RDP Setup
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_timeout:
+        description: 'Maximum session duration (minutes)'
+        required: false
+        default: '360'
+        type: string
+
+env:
+  RDP_USER: 'github-rdp-user'
+  MAX_SESSION_DURATION: ${{ github.event.inputs.session_timeout }}
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: ${{ env.MAX_SESSION_DURATION }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: System Hardening
+        run: |
+          # Enable Windows Defender and firewall
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+
+          # Enable RDP but require Network Level Authentication (critical security)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 1 -Force
+
+          # Configure enhanced RDP security settings
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "MinEncryptionLevel" -Value 3 -Force
+          
+          # Set session timeout (automatic disconnection)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "MaxIdleTime" -Value 1800000 -Force  # 30 minutes
+
+          # Remove any existing firewall rules for RDP
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          
+          # Enable Windows Event Logging for RDP connections
+          auditpol /set /subcategory:"Logon" /success:enable /failure:enable
+          auditpol /set /subcategory:"Other Logon/Logoff Events" /success:enable /failure:enable
+
+      - name: Create Secure RDP User
+        run: |
+          # Generate strong password (20+ characters)
+          Add-Type -AssemblyName System.Security
+          $password = -join ((33..126) | Get-Random -Count 24 | ForEach-Object {[char]$_})
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Create user with limited privileges
+          New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+          
+          # Explicitly deny administrative privileges
+          net localgroup "Administrators" $env:RDP_USER /delete 2>$null
+          
+          # Set account to lock after 5 failed attempts
+          net accounts /lockoutthreshold:5 /lockoutwindow:30 /lockoutduration:30
+          
+          # Store credentials securely
+          echo "RDP_USER=$env:RDP_USER" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          
+          # Register secret for cleanup
+          Write-Output "::add-mask::$password"
+
+      - name: Install and Configure Tailscale
+        run: |
+          # Download and install Tailscale
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+          # Configure Tailscale with ACL restrictions
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+            --hostname=gh-runner-$env:GITHUB_RUN_ID `
+            --accept-routes=false `
+            --ssh=false
+          
+          # Wait for IP assignment
+          $retries = 0
+          while ($retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              if ($tsIP) {
+                  echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+                  break
+              }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned"
+              exit 1
+          }
+
+      - name: Configure Session Monitoring
+        run: |
+          # Create monitoring script
+          $monitorScript = @"
+          `$logPath = "`$env:TEMP\rdp-session-monitor.log"
+          `$maxDuration = $env:MAX_SESSION_DURATION
+          `$startTime = Get-Date
+          
+          while (`$true) {
+              `$session = query session 2>`$null | Where-Object { `$_ -match "$env:RDP_USER" }
+              `$elapsed = (Get-Date) - `$startTime
+              
+              if (`$elapsed.TotalMinutes -gt `$maxDuration) {
+                  Write-Output "[`$(Get-Date)] Session exceeded maximum duration" | Out-File `$logPath -Append
+                  logoff /server:`$env:COMPUTERNAME $env:RDP_USER
+                  break
+              }
+              
+              if (`$session) {
+                  Write-Output "[`$(Get-Date)] Active session detected" | Out-File `$logPath -Append
+              }
+              
+              Start-Sleep -Seconds 60
+          }
+          "@
+          
+          Set-Content -Path "$env:TEMP\session-monitor.ps1" -Value $monitorScript
+          
+          # Start monitoring as background job
+          Start-Process PowerShell -ArgumentList "-File", "$env:TEMP\session-monitor.ps1" -WindowStyle Hidden
+
+      - name: Verify Secure Configuration
+        run: |
+          # Test that NLA is enabled
+          $nlaEnabled = Get-ItemPropertyValue -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication"
+          if ($nlaEnabled -ne 1) {
+              Write-Error "Network Level Authentication is not enabled"
+              exit 1
+          }
+          
+          # Verify user is not in Administrators group
+          $isAdmin = (Get-LocalGroupMember -Group "Administrators" | Where-Object { $_.Name -like "*$env:RDP_USER*" }) -ne $null
+          if ($isAdmin) {
+              Write-Error "User has administrative privileges"
+              exit 1
+          }
+          
+          Write-Host "Security configuration verified successfully"
+
+      - name: Display Secure Connection Information
+        run: |
+          Write-Host "`n=== SECURE RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: **************"
+          Write-Host "Session Timeout: $env:MAX_SESSION_DURATION minutes"
+          Write-Host "Security Features:"
+          Write-Host "  - Network Level Authentication (NLA) Enabled"
+          Write-Host "  - Non-administrative User Account"
+          Write-Host "  - Account Lockout Policy (5 attempts)"
+          Write-Host "  - Session Monitoring Active"
+          Write-Host "  - Limited Session Duration"
+          Write-Host "=========================`n"
+          
+          # Keep runner active with timeout
+          $startTime = Get-Date
+          while ($true) {
+              $elapsed = (Get-Date) - $startTime
+              if ($elapsed.TotalMinutes -gt $env:MAX_SESSION_DURATION) {
+                  Write-Host "Session duration limit reached"
+                  exit 0
+              }
+              Write-Host "[$(Get-Date)] RDP session active - Time remaining: $($env:MAX_SESSION_DURATION - [int]$elapsed.TotalMinutes) minutes"
+              Start-Sleep -Seconds 300
+          }
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Terminate any active sessions
+          logoff /server:$env:COMPUTERNAME $env:RDP_USER 2>$null
+          
+          # Remove user account
+          Remove-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
+          
+          # Disable RDP
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 1 -Force
+          
+          # Disconnect Tailscale
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" down
